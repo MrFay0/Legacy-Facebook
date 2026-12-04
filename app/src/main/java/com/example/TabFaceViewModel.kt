@@ -35,8 +35,8 @@ class TabFaceViewModel(application: Application) : AndroidViewModel(application)
     companion object {
         const val BACKEND_WIDTH = 600
         const val BACKEND_HEIGHT = 900
-        const val DEFAULT_BACKEND_URL = "YOUR_BACKEND_URL"
-        const val DEFAULT_APP_SECRET = "YOUR_SECRET_PIN"
+        val DEFAULT_BACKEND_URL: String = BuildConfig.TABFACE_BACKEND_URL
+        val DEFAULT_APP_SECRET: String = BuildConfig.TABFACE_APP_SECRET
         const val DEFAULT_QUALITY = 65
 
         private const val PREFS_NAME = "tabface_preview_prefs"
@@ -48,8 +48,8 @@ class TabFaceViewModel(application: Application) : AndroidViewModel(application)
     private val prefs = application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val httpClient =
         OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
@@ -64,8 +64,20 @@ class TabFaceViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun loadInitialState(): TabFaceUiState {
-        val url = prefs.getString(KEY_BACKEND_URL, DEFAULT_BACKEND_URL) ?: DEFAULT_BACKEND_URL
-        val secret = prefs.getString(KEY_APP_SECRET, DEFAULT_APP_SECRET) ?: DEFAULT_APP_SECRET
+        val savedUrl = prefs.getString(KEY_BACKEND_URL, null)
+        val savedSecret = prefs.getString(KEY_APP_SECRET, null)
+        val url =
+            if (savedUrl.isNullOrBlank() || savedUrl == "YOUR_BACKEND_URL") {
+                DEFAULT_BACKEND_URL
+            } else {
+                savedUrl
+            }
+        val secret =
+            if (savedSecret.isNullOrBlank() || savedSecret == "YOUR_SECRET_PIN") {
+                DEFAULT_APP_SECRET
+            } else {
+                savedSecret
+            }
         val quality = prefs.getInt(KEY_QUALITY, DEFAULT_QUALITY).coerceIn(15, 95)
         return TabFaceUiState(
             backendUrl = url,

@@ -60,6 +60,8 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          BACKEND_URL: ${{ secrets.BACKEND_URL }}
+          APP_SECRET: ${{ secrets.APP_SECRET }}
         run: |
           gradle assembleRelease \
             -PappVersionCode=${{ github.run_number }} \

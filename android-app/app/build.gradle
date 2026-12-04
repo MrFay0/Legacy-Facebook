@@ -4,6 +4,8 @@ plugins {
 
 def dynamicVersionCode = project.hasProperty('appVersionCode') ? project.property('appVersionCode').toString().toInteger() : 1
 def dynamicVersionName = project.hasProperty('appVersionName') ? project.property('appVersionName').toString() : "1.0.1"
+def configuredBackendUrl = (System.getenv("BACKEND_URL") ?: (project.hasProperty('appBackendUrl') ? project.property('appBackendUrl').toString() : "https://mrfay-tabface-server.hf.space")).replace("\"", "\\\"")
+def configuredAppSecret = (System.getenv("APP_SECRET") ?: (project.hasProperty('appSecret') ? project.property('appSecret').toString() : "my-tabface-8492")).replace("\"", "\\\"")
 
 def envKeystoreFile = System.getenv("KEYSTORE_FILE")
 def envKeystorePassword = System.getenv("KEYSTORE_PASSWORD")
@@ -20,6 +22,8 @@ android {
         targetSdkVersion 23
         versionCode dynamicVersionCode
         versionName dynamicVersionName
+        buildConfigField "String", "DEFAULT_BACKEND_URL", "\"${configuredBackendUrl}\""
+        buildConfigField "String", "DEFAULT_APP_SECRET", "\"${configuredAppSecret}\""
     }
 
     signingConfigs {

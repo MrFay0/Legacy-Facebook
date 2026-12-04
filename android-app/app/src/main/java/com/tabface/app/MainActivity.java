@@ -47,12 +47,12 @@ public class MainActivity extends Activity {
     private static final String KEY_APP_SECRET = "app_secret";
     private static final String KEY_JPEG_QUALITY = "jpeg_quality";
 
-    private static final String DEFAULT_BACKEND_URL = "YOUR_BACKEND_URL";
-    private static final String DEFAULT_APP_SECRET = "YOUR_SECRET_PIN";
+    private static final String DEFAULT_BACKEND_URL = BuildConfig.DEFAULT_BACKEND_URL;
+    private static final String DEFAULT_APP_SECRET = BuildConfig.DEFAULT_APP_SECRET;
     private static final int DEFAULT_JPEG_QUALITY = 65;
 
-    private static final int CONNECT_TIMEOUT_MS = 15000;
-    private static final int READ_TIMEOUT_MS = 30000;
+    private static final int CONNECT_TIMEOUT_MS = 20000;
+    private static final int READ_TIMEOUT_MS = 60000;
 
     private ImageView viewportImageView;
     private ProgressBar topLoadingBar;
@@ -506,11 +506,19 @@ public class MainActivity extends Activity {
     }
 
     private String getBackendUrl() {
-        return prefs.getString(KEY_BACKEND_URL, DEFAULT_BACKEND_URL);
+        String saved = prefs.getString(KEY_BACKEND_URL, null);
+        if (saved == null || saved.trim().length() == 0 || "YOUR_BACKEND_URL".equals(saved.trim())) {
+            return DEFAULT_BACKEND_URL;
+        }
+        return saved;
     }
 
     private String getAppSecret() {
-        return prefs.getString(KEY_APP_SECRET, DEFAULT_APP_SECRET);
+        String saved = prefs.getString(KEY_APP_SECRET, null);
+        if (saved == null || saved.trim().length() == 0 || "YOUR_SECRET_PIN".equals(saved.trim())) {
+            return DEFAULT_APP_SECRET;
+        }
+        return saved;
     }
 
     private int getJpegQuality() {
@@ -520,7 +528,7 @@ public class MainActivity extends Activity {
     private boolean isBackendConfigured() {
         String url = normalizeBaseUrl(getBackendUrl());
         return url.length() > 0
-                && !DEFAULT_BACKEND_URL.equals(url)
+                && !"YOUR_BACKEND_URL".equals(url)
                 && (url.startsWith("http://") || url.startsWith("https://"));
     }
 

@@ -1,5 +1,7 @@
 import os
 
+# Disable Gradio's Node SSR proxy so it does not collide with Uvicorn on port 7860.
+os.environ["GRADIO_SSR_MODE"] = "false"
 # Store Playwright Chromium binary in writable /tmp directory on Hugging Face Spaces.
 os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/tmp/ms-playwright")
 
@@ -28,5 +30,5 @@ with gr.Blocks(title="TabFace Cloud Renderer") as demo:
 app = gr.mount_gradio_app(fastapi_app, demo, path="/")
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "7860"))
+    port = int(os.environ.get("GRADIO_SERVER_PORT") or os.environ.get("PORT") or "7860")
     uvicorn.run(app, host="0.0.0.0", port=port, workers=1)

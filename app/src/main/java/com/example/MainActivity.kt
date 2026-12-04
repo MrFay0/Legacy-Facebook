@@ -175,7 +175,8 @@ fun TabFaceScreen(viewModel: TabFaceViewModel = viewModel()) {
                     modifier = Modifier.fillMaxSize().testTag("cloud_viewport_image"),
                 )
             } else {
-                SetupOrErrorCard(
+                ConnectingOrErrorCard(
+                    isLoading = uiState.isLoading,
                     isConfigured = uiState.isConfigured,
                     errorMessage = uiState.errorMessage,
                     onOpenSettings = { showSettingsDialog = true },
@@ -242,7 +243,8 @@ fun TabFaceScreen(viewModel: TabFaceViewModel = viewModel()) {
 }
 
 @Composable
-private fun SetupOrErrorCard(
+private fun ConnectingOrErrorCard(
+    isLoading: Boolean,
     isConfigured: Boolean,
     errorMessage: String?,
     onOpenSettings: () -> Unit,
@@ -265,33 +267,41 @@ private fun SetupOrErrorCard(
             )
             Spacer(modifier = Modifier.height(16.dp))
             Text(
-                text = stringResource(R.string.setup_title),
+                text = if (isLoading) "Connecting to TabFace..." else stringResource(R.string.setup_title),
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface,
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = errorMessage ?: stringResource(R.string.setup_subtitle),
+                text =
+                    when {
+                        isLoading -> "Loading your cloud Facebook session. First startup can take ~20 seconds."
+                        errorMessage != null -> errorMessage
+                        else -> stringResource(R.string.setup_subtitle)
+                    },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
             )
-            Spacer(modifier = Modifier.height(20.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (isConfigured) {
-                    OutlinedButton(
-                        onClick = onRetry,
-                        modifier = Modifier.testTag("retry_button"),
-                    ) {
-                        Text(stringResource(R.string.action_retry))
+            if (!isLoading) {
+                Spacer(modifier = Modifier.height(20.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (isConfigured) {
+                        Button(
+                            onClick = onRetry,
+                            modifier = Modifier.testTag("retry_button"),
+                        ) {
+                            Text(stringResource(R.string.action_retry))
+                        }
+                    } else {
+                        Button(
+                            onClick = onOpenSettings,
+                            modifier = Modifier.testTag("configure_backend_button"),
+                        ) {
+                            Text(stringResource(R.string.setup_button))
+                        }
                     }
-                }
-                Button(
-                    onClick = onOpenSettings,
-                    modifier = Modifier.testTag("configure_backend_button"),
-                ) {
-                    Text(stringResource(R.string.setup_button))
                 }
             }
         }
