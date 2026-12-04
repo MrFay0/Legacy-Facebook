@@ -1,0 +1,93 @@
+name: Build & Release TabFace APK
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build Signed API 16 APK & Publish Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 11 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '11'
+
+      - name: Set up Gradle 7.6
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '7.6'
+
+      - name: Validate and decode release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::Missing Android signing secrets! Consistent signing is required for 1-click in-app auto-updates."
+            echo ""
+            echo "Generate a release keystore once locally:"
+            echo "  keytool -genkey -v -keystore release.jks -keyalg RSA -keysize 2048 -validity 10000 -alias tabface"
+            echo ""
+            echo "Encode it to Base64 (single line):"
+            echo "  base64 -w 0 release.jks"
+            echo ""
+            echo "Then add these 4 Repository Secrets in GitHub (Settings -> Secrets and variables -> Actions):"
+            echo "  - KEYSTORE_BASE64   (output of base64 command)"
+            echo "  - KEYSTORE_PASSWORD (keystore store password)"
+            echo "  - KEY_ALIAS         (e.g. tabface)"
+            echo "  - KEY_PASSWORD      (key password)"
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 --decode > android-app/app/release.jks
+
+      - name: Build signed release APK
+        working-directory: android-app
+        env:
+          KEYSTORE_FILE: ${{ github.workspace }}/android-app/app/release.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          gradle assembleRelease \
+            -PappVersionCode=${{ github.run_number }} \
+            -PappVersionName=1.0.${{ github.run_number }} \
+            --no-daemon
+
+      - name: Rename signed APK for release
+        run: |
+          APK_SRC="android-app/app/build/outputs/apk/release/app-release.apk"
+          APK_DST="TabFace-v1.0.${{ github.run_number }}.apk"
+          if [ ! -f "$APK_SRC" ]; then
+            echo "::error::Expected signed APK not found at $APK_SRC"
+            exit 1
+          fi
+          cp "$APK_SRC" "$APK_DST"
+          ls -lh "$APK_DST"
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f android-app/app/release.jks
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: TabFace v1.0.${{ github.run_number }}
+          body: |
+            Automated release for Samsung Galaxy Tab 2 (Android 4.1.2 / API 16).
+            - **Version:** `1.0.${{ github.run_number }}` (`versionCode=${{ github.run_number }}`)
+            - **Commit:** `${{ github.sha }}`
+          files: TabFace-v1.0.${{ github.run_number }}.apk

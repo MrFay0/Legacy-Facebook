@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_viewport">#0B0E14</color>
+    <color name="bg_toolbar">#141923</color>
+    <color name="bg_toolbar_divider">#252D3D</color>
+    <color name="bg_button_pressed">#243147</color>
+    <color name="accent_blue">#1877F2</color>
+    <color name="text_primary">#F3F6FA</color>
+    <color name="text_secondary">#9AA5B8</color>
+    <color name="status_overlay">#D9111622</color>
+</resources>

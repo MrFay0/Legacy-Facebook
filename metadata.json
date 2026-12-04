@@ -1,0 +1,6 @@
+{
+  "name": "TabFace",
+  "description": "Cloud-rendered Facebook client for legacy Android 4.1.2 (Galaxy Tab 2) with FastAPI Playwright backend and GitHub Releases auto-updater",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

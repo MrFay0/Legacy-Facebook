@@ -1,0 +1,67 @@
+plugins {
+    id 'com.android.application'
+}
+
+def dynamicVersionCode = project.hasProperty('appVersionCode') ? project.property('appVersionCode').toString().toInteger() : 1
+def dynamicVersionName = project.hasProperty('appVersionName') ? project.property('appVersionName').toString() : "1.0.1"
+
+def envKeystoreFile = System.getenv("KEYSTORE_FILE")
+def envKeystorePassword = System.getenv("KEYSTORE_PASSWORD")
+def envKeyAlias = System.getenv("KEY_ALIAS")
+def envKeyPassword = System.getenv("KEY_PASSWORD")
+
+android {
+    namespace 'com.tabface.app'
+    compileSdkVersion 30
+
+    defaultConfig {
+        applicationId "com.tabface.app"
+        minSdkVersion 16
+        targetSdkVersion 23
+        versionCode dynamicVersionCode
+        versionName dynamicVersionName
+    }
+
+    signingConfigs {
+        release {
+            if (envKeystoreFile != null && !envKeystoreFile.trim().isEmpty()) {
+                storeFile file(envKeystoreFile)
+                storePassword envKeystorePassword
+                keyAlias envKeyAlias
+                keyPassword envKeyPassword
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            shrinkResources false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (envKeystoreFile != null && !envKeystoreFile.trim().isEmpty()) {
+                signingConfig signingConfigs.release
+            }
+        }
+        debug {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    lintOptions {
+        checkReleaseBuilds false
+        abortOnError false
+    }
+}
+
+dependencies {
+    // Pure Android SDK (API 16) + standard Java libraries only. Zero external dependencies.
+}

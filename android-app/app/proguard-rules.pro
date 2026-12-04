@@ -1,0 +1,2 @@
+-keep class com.tabface.app.** { *; }
+-dontwarn javax.net.ssl.**
