@@ -2,6 +2,7 @@ import asyncio
 import hmac
 import logging
 import os
+import sys
 from contextlib import asynccontextmanager
 from typing import Literal, Optional
 
@@ -52,9 +53,31 @@ class BrowserSessionManager:
         self._context: Optional[BrowserContext] = None
         self._page: Optional[Page] = None
         self._lock = asyncio.Lock()
+        self._init_task: Optional[asyncio.Task] = None
 
-    async def start(self) -> None:
+    def schedule_start(self) -> None:
+        if self._init_task is None or self._init_task.done():
+            self._init_task = asyncio.create_task(self.ensure_started())
+
+    async def ensure_started(self) -> None:
+        async with self._lock:
+            if self._context is None:
+                await self._start_unlocked()
+
+    async def _ensure_chromium_binary(self) -> None:
+        browsers_dir = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+        if browsers_dir and (not os.path.isdir(browsers_dir) or not os.listdir(browsers_dir)):
+            logger.info("Installing Playwright Chromium into %s ...", browsers_dir)
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "playwright", "install", "chromium"
+            )
+            rc = await proc.wait()
+            if rc != 0:
+                raise RuntimeError(f"playwright install chromium exited with code {rc}")
+
+    async def _start_unlocked(self) -> None:
         os.makedirs(USER_DATA_DIR, exist_ok=True)
+        await self._ensure_chromium_binary()
         self._playwright = await async_playwright().start()
         self._context = await self._playwright.chromium.launch_persistent_context(
             user_data_dir=USER_DATA_DIR,
@@ -103,6 +126,8 @@ class BrowserSessionManager:
             logger.exception("Initial navigation error: %s", exc)
 
     async def stop(self) -> None:
+        if self._init_task is not None and not self._init_task.done():
+            self._init_task.cancel()
         async with self._lock:
             if self._context is not None:
                 try:
@@ -141,7 +166,7 @@ class BrowserSessionManager:
 
     async def _ensure_page_unlocked(self) -> Page:
         if self._context is None:
-            await self.start()
+            await self._start_unlocked()
 
         assert self._context is not None
         if self._page is None or self._page.is_closed():
@@ -233,7 +258,7 @@ async def lifespan(_app: FastAPI):
         logger.warning(
             "APP_SECRET environment variable is empty! Set APP_SECRET to secure your session."
         )
-    await session_manager.start()
+    session_manager.schedule_start()
     try:
         yield
     finally:
