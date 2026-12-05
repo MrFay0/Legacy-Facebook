@@ -9,9 +9,14 @@
     <string name="btn_settings">Settings</string>
     <string name="btn_retry">Retry</string>
     <string name="dialog_type_title">Type into Focused Input</string>
-    <string name="dialog_type_hint">Enter text, search query, or message...</string>
+    <string name="dialog_type_hint">Type text, search, or message...</string>
+    <string name="dialog_type_password_hint">Type password...</string>
     <string name="dialog_type_send">Send</string>
     <string name="dialog_type_send_enter">Send + Enter</string>
+    <string name="btn_enter">Enter</string>
+    <string name="btn_backspace">Backspace</string>
+    <string name="btn_clear">Clear</string>
+    <string name="btn_close_keyboard">Hide</string>
     <string name="dialog_cancel">Cancel</string>
     <string name="dialog_settings_title">TabFace Settings</string>
     <string name="dialog_settings_url_label">Backend URL</string>

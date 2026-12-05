@@ -24,17 +24,21 @@ data class TabFaceUiState(
     val backendUrl: String = TabFaceViewModel.DEFAULT_BACKEND_URL,
     val appSecret: String = TabFaceViewModel.DEFAULT_APP_SECRET,
     val jpegQuality: Int = TabFaceViewModel.DEFAULT_QUALITY,
+    val remoteWidth: Int = TabFaceViewModel.DEFAULT_VIEWPORT_WIDTH,
+    val remoteHeight: Int = TabFaceViewModel.DEFAULT_VIEWPORT_HEIGHT,
     val frameBitmap: Bitmap? = null,
     val isLoading: Boolean = false,
     val errorMessage: String? = null,
     val isConfigured: Boolean = false,
+    val showKeyboardBar: Boolean = false,
+    val isPasswordInput: Boolean = false,
 )
 
 class TabFaceViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
-        const val BACKEND_WIDTH = 600
-        const val BACKEND_HEIGHT = 900
+        const val DEFAULT_VIEWPORT_WIDTH = 412
+        const val DEFAULT_VIEWPORT_HEIGHT = 820
         val DEFAULT_BACKEND_URL: String = BuildConfig.TABFACE_BACKEND_URL
         val DEFAULT_APP_SECRET: String = BuildConfig.TABFACE_APP_SECRET
         const val DEFAULT_QUALITY = 65
@@ -57,11 +61,8 @@ class TabFaceViewModel(application: Application) : AndroidViewModel(application)
     private val _uiState = MutableStateFlow(loadInitialState())
     val uiState: StateFlow<TabFaceUiState> = _uiState.asStateFlow()
 
-    init {
-        if (_uiState.value.isConfigured) {
-            fetchFrame()
-        }
-    }
+    private var lastSyncedWidth = 0
+    private var lastSyncedHeight = 0
 
     private fun loadInitialState(): TabFaceUiState {
         val savedUrl = prefs.getString(KEY_BACKEND_URL, null)
@@ -84,6 +85,27 @@ class TabFaceViewModel(application: Application) : AndroidViewModel(application)
             appSecret = secret,
             jpegQuality = quality,
             isConfigured = isUrlValid(url),
+        )
+    }
+
+    fun syncViewportSize(targetWidth: Int, targetHeight: Int) {
+        val w = targetWidth.coerceIn(320, 900)
+        val h = targetHeight.coerceIn(480, 1280)
+        val changedSignificantly =
+            kotlin.math.abs(w - lastSyncedWidth) >= 12 || kotlin.math.abs(h - lastSyncedHeight) >= 24
+        if (!changedSignificantly && _uiState.value.frameBitmap != null) {
+            return
+        }
+        lastSyncedWidth = w
+        lastSyncedHeight = h
+        if (!_uiState.value.isConfigured) {
+            return
+        }
+        val quality = _uiState.value.jpegQuality
+        executeFrameRequest(
+            isPost = false,
+            pathAndQuery = "/frame?quality=$quality&w=$w&h=$h",
+            openKeyboardOnFocus = false,
         )
     }
 
@@ -114,39 +136,78 @@ class TabFaceViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun setKeyboardBarVisible(visible: Boolean) {
+        _uiState.update { it.copy(showKeyboardBar = visible) }
+    }
+
     fun fetchFrame() {
-        val quality = _uiState.value.jpegQuality
-        executeFrameRequest(isPost = false, pathAndQuery = "/frame?quality=$quality")
+        val state = _uiState.value
+        val w = if (lastSyncedWidth > 0) lastSyncedWidth else state.remoteWidth
+        val h = if (lastSyncedHeight > 0) lastSyncedHeight else state.remoteHeight
+        executeFrameRequest(
+            isPost = false,
+            pathAndQuery = "/frame?quality=${state.jpegQuality}&w=$w&h=$h",
+            openKeyboardOnFocus = false,
+        )
     }
 
     fun sendTap(x: Int, y: Int) {
-        val clampedX = x.coerceIn(0, BACKEND_WIDTH - 1)
-        val clampedY = y.coerceIn(0, BACKEND_HEIGHT - 1)
-        val quality = _uiState.value.jpegQuality
-        executeFrameRequest(isPost = true, pathAndQuery = "/tap?x=$clampedX&y=$clampedY&quality=$quality")
+        val state = _uiState.value
+        val clampedX = x.coerceIn(0, state.remoteWidth - 1)
+        val clampedY = y.coerceIn(0, state.remoteHeight - 1)
+        executeFrameRequest(
+            isPost = true,
+            pathAndQuery = "/tap?x=$clampedX&y=$clampedY&quality=${state.jpegQuality}",
+            openKeyboardOnFocus = true,
+        )
     }
 
     fun sendScroll(dy: Int) {
         val clampedDy = dy.coerceIn(-2400, 2400)
         val quality = _uiState.value.jpegQuality
-        executeFrameRequest(isPost = true, pathAndQuery = "/scroll?dy=$clampedDy&quality=$quality")
+        executeFrameRequest(
+            isPost = true,
+            pathAndQuery = "/scroll?dy=$clampedDy&quality=$quality",
+            openKeyboardOnFocus = false,
+        )
     }
 
-    fun sendType(text: String, pressEnter: Boolean) {
+    fun sendType(text: String, pressEnter: Boolean, clearFirst: Boolean = false) {
         val encoded = URLEncoder.encode(text, "UTF-8")
         val quality = _uiState.value.jpegQuality
         executeFrameRequest(
             isPost = true,
-            pathAndQuery = "/type?text=$encoded&enter=$pressEnter&quality=$quality",
+            pathAndQuery = "/type?text=$encoded&enter=$pressEnter&clear=$clearFirst&quality=$quality",
+            openKeyboardOnFocus = !pressEnter,
+            keepKeyboardOpen = !pressEnter,
+        )
+    }
+
+    fun sendKey(key: String) {
+        val quality = _uiState.value.jpegQuality
+        executeFrameRequest(
+            isPost = true,
+            pathAndQuery = "/key?key=$key&quality=$quality",
+            openKeyboardOnFocus = true,
+            keepKeyboardOpen = key != "Enter" && key != "Escape",
         )
     }
 
     fun sendNav(action: String) {
         val quality = _uiState.value.jpegQuality
-        executeFrameRequest(isPost = true, pathAndQuery = "/nav?action=$action&quality=$quality")
+        executeFrameRequest(
+            isPost = true,
+            pathAndQuery = "/nav?action=$action&quality=$quality",
+            openKeyboardOnFocus = false,
+        )
     }
 
-    private fun executeFrameRequest(isPost: Boolean, pathAndQuery: String) {
+    private fun executeFrameRequest(
+        isPost: Boolean,
+        pathAndQuery: String,
+        openKeyboardOnFocus: Boolean,
+        keepKeyboardOpen: Boolean = false,
+    ) {
         val state = _uiState.value
         if (!state.isConfigured) {
             return
@@ -188,6 +249,13 @@ class TabFaceViewModel(application: Application) : AndroidViewModel(application)
                             }
                         }
                         else -> {
+                            val headerW = response.header("X-Viewport-Width")?.toIntOrNull()
+                            val headerH = response.header("X-Viewport-Height")?.toIntOrNull()
+                            val inputFocused =
+                                response.header("X-Input-Focused")?.equals("true", ignoreCase = true) == true
+                            val inputPassword =
+                                response.header("X-Input-Password")?.equals("true", ignoreCase = true) == true
+
                             val bytes = response.body?.bytes()
                             val options =
                                 BitmapFactory.Options().apply {
@@ -207,9 +275,19 @@ class TabFaceViewModel(application: Application) : AndroidViewModel(application)
                                     )
                                 }
                             } else {
-                                _uiState.update {
-                                    it.copy(
+                                _uiState.update { current ->
+                                    val nextShowKeyboard =
+                                        when {
+                                            keepKeyboardOpen -> current.showKeyboardBar || inputFocused
+                                            openKeyboardOnFocus -> inputFocused
+                                            else -> false
+                                        }
+                                    current.copy(
                                         frameBitmap = bitmap,
+                                        remoteWidth = headerW ?: current.remoteWidth,
+                                        remoteHeight = headerH ?: current.remoteHeight,
+                                        showKeyboardBar = nextShowKeyboard,
+                                        isPasswordInput = inputPassword,
                                         isLoading = false,
                                         errorMessage = null,
                                     )
@@ -234,7 +312,7 @@ class TabFaceViewModel(application: Application) : AndroidViewModel(application)
     private fun isUrlValid(raw: String): Boolean {
         val cleaned = normalizeUrl(raw)
         return cleaned.isNotEmpty() &&
-            cleaned != DEFAULT_BACKEND_URL &&
+            cleaned != "YOUR_BACKEND_URL" &&
             (cleaned.startsWith("http://") || cleaned.startsWith("https://"))
     }
 }

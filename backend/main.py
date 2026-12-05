@@ -2,9 +2,10 @@ import asyncio
 import hmac
 import logging
 import os
+import random
 import sys
 from contextlib import asynccontextmanager
-from typing import Literal, Optional
+from typing import Literal, Optional, Tuple
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response, status
 from playwright.async_api import (
@@ -22,31 +23,108 @@ logging.basicConfig(
 )
 logger = logging.getLogger("tabface.backend")
 
-VIEWPORT_WIDTH = 600
-VIEWPORT_HEIGHT = 900
+DEFAULT_VIEWPORT_WIDTH = 412
+DEFAULT_VIEWPORT_HEIGHT = 820
+MIN_VIEWPORT_WIDTH = 320
+MAX_VIEWPORT_WIDTH = 900
+MIN_VIEWPORT_HEIGHT = 480
+MAX_VIEWPORT_HEIGHT = 1280
+
 HOME_URL = "https://m.facebook.com"
 USER_DATA_DIR = os.environ.get("USER_DATA_DIR", "/tmp/fb_profile")
 APP_SECRET = os.environ.get("APP_SECRET", "")
+BROWSER_TIMEZONE = os.environ.get("BROWSER_TIMEZONE", "America/New_York")
 
 MOBILE_USER_AGENT = (
     "Mozilla/5.0 (Linux; Android 13; Pixel 7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/129.0.0.0 Mobile Safari/537.36"
+    "Chrome/130.0.6723.31 Mobile Safari/537.36"
 )
 
+# Only block heavy streaming video/audio; keep all Facebook scripts, CSS, images, and integrity checks intact.
 BLOCKED_RESOURCE_TYPES = {"media"}
-BLOCKED_URL_SUBSTRINGS = (
-    "doubleclick.net",
-    "googlesyndication.com",
-    "google-analytics.com",
-    "googletagmanager.com",
-    "/ajax/bz",
-    "/logging_client_events",
-)
+
+STEALTH_INIT_SCRIPT = """
+() => {
+  Object.defineProperty(navigator, 'webdriver', {
+    get: () => undefined,
+    configurable: true,
+  });
+  Object.defineProperty(navigator, 'languages', {
+    get: () => ['en-US', 'en'],
+    configurable: true,
+  });
+  Object.defineProperty(navigator, 'platform', {
+    get: () => 'Linux armv8l',
+    configurable: true,
+  });
+  Object.defineProperty(navigator, 'maxTouchPoints', {
+    get: () => 5,
+    configurable: true,
+  });
+  Object.defineProperty(navigator, 'hardwareConcurrency', {
+    get: () => 8,
+    configurable: true,
+  });
+  Object.defineProperty(navigator, 'deviceMemory', {
+    get: () => 4,
+    configurable: true,
+  });
+  if (!window.chrome) {
+    Object.defineProperty(window, 'chrome', {
+      value: { runtime: {}, app: { isInstalled: false } },
+      configurable: true,
+    });
+  }
+  const originalQuery = window.navigator.permissions && window.navigator.permissions.query;
+  if (originalQuery) {
+    window.navigator.permissions.query = (parameters) => (
+      parameters && parameters.name === 'notifications'
+        ? Promise.resolve({ state: Notification.permission })
+        : originalQuery.call(window.navigator.permissions, parameters)
+    );
+  }
+}
+"""
+
+ACTIVE_INPUT_SCRIPT = """
+() => {
+  const el = document.activeElement;
+  if (!el) return { editable: false, isPassword: false };
+  const tag = (el.tagName || '').toUpperCase();
+  const type = (el.getAttribute && (el.getAttribute('type') || '')).toLowerCase();
+  const nonTextTypes = [
+    'button', 'submit', 'reset', 'checkbox', 'radio',
+    'file', 'image', 'hidden', 'range', 'color'
+  ];
+  const isTextInput = tag === 'INPUT' && !nonTextTypes.includes(type);
+  const editable = isTextInput || tag === 'TEXTAREA' || Boolean(el.isContentEditable);
+  return {
+    editable: editable,
+    isPassword: tag === 'INPUT' && type === 'password'
+  };
+}
+"""
+
+
+class FrameResult:
+    def __init__(
+        self,
+        jpeg_bytes: bytes,
+        width: int,
+        height: int,
+        input_focused: bool,
+        input_password: bool,
+    ) -> None:
+        self.jpeg_bytes = jpeg_bytes
+        self.width = width
+        self.height = height
+        self.input_focused = input_focused
+        self.input_password = input_password
 
 
 class BrowserSessionManager:
-    """Manages a single persistent headless Chromium context and serializes all input."""
+    """Manages a single persistent headless Chromium context with anti-bot stealth and dynamic viewport."""
 
     def __init__(self) -> None:
         self._playwright: Optional[Playwright] = None
@@ -54,6 +132,8 @@ class BrowserSessionManager:
         self._page: Optional[Page] = None
         self._lock = asyncio.Lock()
         self._init_task: Optional[asyncio.Task] = None
+        self._viewport_width = DEFAULT_VIEWPORT_WIDTH
+        self._viewport_height = DEFAULT_VIEWPORT_HEIGHT
 
     def schedule_start(self) -> None:
         if self._init_task is None or self._init_task.done():
@@ -82,30 +162,34 @@ class BrowserSessionManager:
         self._context = await self._playwright.chromium.launch_persistent_context(
             user_data_dir=USER_DATA_DIR,
             headless=True,
-            viewport={"width": VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT},
-            device_scale_factor=1,
+            viewport={"width": self._viewport_width, "height": self._viewport_height},
+            device_scale_factor=1.5,
             is_mobile=True,
             has_touch=True,
             user_agent=MOBILE_USER_AGENT,
             locale="en-US",
-            timezone_id="UTC",
+            timezone_id=BROWSER_TIMEZONE,
             ignore_https_errors=False,
+            extra_http_headers={
+                "Accept-Language": "en-US,en;q=0.9",
+                "Sec-CH-UA": '"Chromium";v="130", "Google Chrome";v="130", "Not?A_Brand";v="99"',
+                "Sec-CH-UA-Mobile": "?1",
+                "Sec-CH-UA-Platform": '"Android"',
+            },
+            ignore_default_args=["--enable-automation"],
             args=[
                 "--no-sandbox",
                 "--disable-setuid-sandbox",
                 "--disable-dev-shm-usage",
-                "--disable-gpu",
-                "--disable-extensions",
-                "--disable-background-networking",
-                "--disable-sync",
-                "--disable-translate",
-                "--metrics-recording-only",
+                "--disable-blink-features=AutomationControlled",
+                "--disable-infobars",
                 "--mute-audio",
                 "--no-first-run",
                 "--autoplay-policy=user-gesture-required",
                 "--renderer-process-limit=2",
             ],
         )
+        await self._context.add_init_script(STEALTH_INIT_SCRIPT)
         await self._context.route("**/*", self._route_filter)
         self._context.on("page", self._on_new_page)
 
@@ -145,17 +229,9 @@ class BrowserSessionManager:
                 self._playwright = None
 
     async def _route_filter(self, route: Route) -> None:
-        request = route.request
-        if request.resource_type in BLOCKED_RESOURCE_TYPES:
+        if route.request.resource_type in BLOCKED_RESOURCE_TYPES:
             await route.abort()
             return
-
-        url = request.url.lower()
-        for blocked in BLOCKED_URL_SUBSTRINGS:
-            if blocked in url:
-                await route.abort()
-                return
-
         await route.continue_()
 
     def _on_new_page(self, new_page: Page) -> None:
@@ -177,53 +253,140 @@ class BrowserSessionManager:
                 self._page = await self._context.new_page()
                 self._page.set_default_timeout(15000)
                 self._page.set_default_navigation_timeout(25000)
+                await self._page.set_viewport_size(
+                    {"width": self._viewport_width, "height": self._viewport_height}
+                )
                 try:
                     await self._page.goto(HOME_URL, wait_until="domcontentloaded")
                 except PlaywrightTimeoutError:
                     pass
         return self._page
 
-    async def _capture_unlocked(self, page: Page, quality: int) -> bytes:
+    async def _apply_viewport_unlocked(
+        self, page: Page, w: Optional[int], h: Optional[int]
+    ) -> None:
+        if w is None or h is None:
+            return
+        clamped_w = max(MIN_VIEWPORT_WIDTH, min(MAX_VIEWPORT_WIDTH, w))
+        clamped_h = max(MIN_VIEWPORT_HEIGHT, min(MAX_VIEWPORT_HEIGHT, h))
+        if clamped_w != self._viewport_width or clamped_h != self._viewport_height:
+            self._viewport_width = clamped_w
+            self._viewport_height = clamped_h
+            await page.set_viewport_size({"width": clamped_w, "height": clamped_h})
+            await asyncio.sleep(0.15)
+
+    async def _inspect_input_state_unlocked(self, page: Page) -> Tuple[bool, bool]:
+        try:
+            info = await page.evaluate(ACTIVE_INPUT_SCRIPT)
+            if isinstance(info, dict):
+                return bool(info.get("editable", False)), bool(info.get("isPassword", False))
+        except Exception:
+            pass
+        return False, False
+
+    async def _capture_unlocked(self, page: Page, quality: int) -> FrameResult:
         clamped_quality = max(15, min(95, quality))
-        return await page.screenshot(
+        jpeg_bytes = await page.screenshot(
             type="jpeg",
             quality=clamped_quality,
             full_page=False,
             animations="disabled",
         )
+        editable, is_password = await self._inspect_input_state_unlocked(page)
+        return FrameResult(
+            jpeg_bytes=jpeg_bytes,
+            width=self._viewport_width,
+            height=self._viewport_height,
+            input_focused=editable,
+            input_password=is_password,
+        )
 
-    async def capture_frame(self, quality: int = 65) -> bytes:
+    async def capture_frame(
+        self,
+        quality: int = 65,
+        w: Optional[int] = None,
+        h: Optional[int] = None,
+    ) -> FrameResult:
         async with self._lock:
+            page = await self._ensure_page_unlocked()
+            await self._apply_viewport_unlocked(page, w, h)
+            return await self._capture_unlocked(page, quality)
+
+    async def resize(self, w: int, h: int, quality: int = 65) -> FrameResult:
+        async with self._lock:
+            page = await self._ensure_page_unlocked()
+            await self._apply_viewport_unlocked(page, w, h)
+            return await self._capture_unlocked(page, quality)
+
+    async def tap(self, x: int, y: int, quality: int = 65) -> FrameResult:
+        async with self._lock:
+            page = await self._ensure_page_unlocked()
+            clamped_x = max(0, min(self._viewport_width - 1, x))
+            clamped_y = max(0, min(self._viewport_height - 1, y))
+            # Human-like move + brief press avoids instant-teleport bot detection and focuses inputs reliably.
+            await page.mouse.move(clamped_x, clamped_y, steps=random.randint(3, 6))
+            await page.mouse.down()
+            await asyncio.sleep(random.uniform(0.04, 0.08))
+            await page.mouse.up()
+            await asyncio.sleep(0.45)
             page = await self._ensure_page_unlocked()
             return await self._capture_unlocked(page, quality)
 
-    async def tap(self, x: int, y: int, quality: int = 65) -> bytes:
-        async with self._lock:
-            page = await self._ensure_page_unlocked()
-            clamped_x = max(0, min(VIEWPORT_WIDTH - 1, x))
-            clamped_y = max(0, min(VIEWPORT_HEIGHT - 1, y))
-            await page.mouse.click(clamped_x, clamped_y)
-            await asyncio.sleep(0.4)
-            page = await self._ensure_page_unlocked()
-            return await self._capture_unlocked(page, quality)
-
-    async def scroll(self, dy: int, quality: int = 65) -> bytes:
+    async def scroll(self, dy: int, quality: int = 65) -> FrameResult:
         async with self._lock:
             page = await self._ensure_page_unlocked()
             clamped_dy = max(-3000, min(3000, dy))
-            await page.mouse.move(VIEWPORT_WIDTH // 2, VIEWPORT_HEIGHT // 2)
-            await page.mouse.wheel(0, clamped_dy)
-            await asyncio.sleep(0.3)
+            await page.mouse.move(self._viewport_width // 2, self._viewport_height // 2)
+            # Split scroll into 2 smooth increments for natural feed behavior.
+            half = clamped_dy // 2
+            await page.mouse.wheel(0, half)
+            await asyncio.sleep(0.08)
+            await page.mouse.wheel(0, clamped_dy - half)
+            await asyncio.sleep(0.28)
             return await self._capture_unlocked(page, quality)
 
-    async def type_text(self, text: str, enter: bool = False, quality: int = 65) -> bytes:
+    async def type_text(
+        self,
+        text: str,
+        enter: bool = False,
+        clear: bool = False,
+        quality: int = 65,
+    ) -> FrameResult:
         async with self._lock:
             page = await self._ensure_page_unlocked()
+            if clear:
+                await page.keyboard.press("Control+A")
+                await page.keyboard.press("Backspace")
+                await asyncio.sleep(0.05)
+
             if text:
-                await page.keyboard.insert_text(text)
+                # Use real key events for ASCII so React/Meta controlled inputs always update state.
+                if all(32 <= ord(ch) <= 126 for ch in text):
+                    await page.keyboard.type(text, delay=32)
+                else:
+                    await page.keyboard.insert_text(text)
+
             if enter:
+                await asyncio.sleep(0.08)
                 await page.keyboard.press("Enter")
-            await asyncio.sleep(0.4)
+
+            await asyncio.sleep(0.45)
+            page = await self._ensure_page_unlocked()
+            return await self._capture_unlocked(page, quality)
+
+    async def press_key(
+        self,
+        key: Literal["Backspace", "Enter", "Tab", "Escape", "ClearAll"],
+        quality: int = 65,
+    ) -> FrameResult:
+        async with self._lock:
+            page = await self._ensure_page_unlocked()
+            if key == "ClearAll":
+                await page.keyboard.press("Control+A")
+                await page.keyboard.press("Backspace")
+            else:
+                await page.keyboard.press(key)
+            await asyncio.sleep(0.3)
             page = await self._ensure_page_unlocked()
             return await self._capture_unlocked(page, quality)
 
@@ -231,7 +394,7 @@ class BrowserSessionManager:
         self,
         action: Literal["back", "forward", "reload", "home"],
         quality: int = 65,
-    ) -> bytes:
+    ) -> FrameResult:
         async with self._lock:
             page = await self._ensure_page_unlocked()
             try:
@@ -265,7 +428,7 @@ async def lifespan(_app: FastAPI):
         await session_manager.stop()
 
 
-app = FastAPI(title="TabFace Cloud Browser", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="TabFace Cloud Browser", version="1.1.0", lifespan=lifespan)
 
 
 def verify_app_token(x_app_token: Optional[str] = Header(default=None, alias="X-App-Token")) -> None:
@@ -282,15 +445,17 @@ def verify_app_token(x_app_token: Optional[str] = Header(default=None, alias="X-
         )
 
 
-def _jpeg_response(frame_bytes: bytes) -> Response:
+def _jpeg_response(result: FrameResult) -> Response:
     return Response(
-        content=frame_bytes,
+        content=result.jpeg_bytes,
         media_type="image/jpeg",
         headers={
             "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
             "Pragma": "no-cache",
-            "X-Viewport-Width": str(VIEWPORT_WIDTH),
-            "X-Viewport-Height": str(VIEWPORT_HEIGHT),
+            "X-Viewport-Width": str(result.width),
+            "X-Viewport-Height": str(result.height),
+            "X-Input-Focused": "true" if result.input_focused else "false",
+            "X-Input-Password": "true" if result.input_password else "false",
         },
     )
 
@@ -305,28 +470,44 @@ async def auth_status(_auth: None = Depends(verify_app_token)) -> dict:
     return {
         "service": "TabFace Cloud Browser",
         "status": "running",
-        "viewport": {"width": VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT},
+        "viewport": {
+            "width": session_manager._viewport_width,
+            "height": session_manager._viewport_height,
+        },
     }
 
 
 @app.get("/frame")
 async def get_frame(
     quality: int = Query(default=65, ge=15, le=95),
+    w: Optional[int] = Query(default=None, ge=MIN_VIEWPORT_WIDTH, le=MAX_VIEWPORT_WIDTH),
+    h: Optional[int] = Query(default=None, ge=MIN_VIEWPORT_HEIGHT, le=MAX_VIEWPORT_HEIGHT),
     _auth: None = Depends(verify_app_token),
 ) -> Response:
-    frame = await session_manager.capture_frame(quality=quality)
-    return _jpeg_response(frame)
+    result = await session_manager.capture_frame(quality=quality, w=w, h=h)
+    return _jpeg_response(result)
+
+
+@app.post("/resize")
+async def post_resize(
+    w: int = Query(..., ge=MIN_VIEWPORT_WIDTH, le=MAX_VIEWPORT_WIDTH),
+    h: int = Query(..., ge=MIN_VIEWPORT_HEIGHT, le=MAX_VIEWPORT_HEIGHT),
+    quality: int = Query(default=65, ge=15, le=95),
+    _auth: None = Depends(verify_app_token),
+) -> Response:
+    result = await session_manager.resize(w=w, h=h, quality=quality)
+    return _jpeg_response(result)
 
 
 @app.post("/tap")
 async def post_tap(
-    x: int = Query(..., ge=0, le=VIEWPORT_WIDTH),
-    y: int = Query(..., ge=0, le=VIEWPORT_HEIGHT),
+    x: int = Query(..., ge=0, le=MAX_VIEWPORT_WIDTH),
+    y: int = Query(..., ge=0, le=MAX_VIEWPORT_HEIGHT),
     quality: int = Query(default=65, ge=15, le=95),
     _auth: None = Depends(verify_app_token),
 ) -> Response:
-    frame = await session_manager.tap(x=x, y=y, quality=quality)
-    return _jpeg_response(frame)
+    result = await session_manager.tap(x=x, y=y, quality=quality)
+    return _jpeg_response(result)
 
 
 @app.post("/scroll")
@@ -335,19 +516,30 @@ async def post_scroll(
     quality: int = Query(default=65, ge=15, le=95),
     _auth: None = Depends(verify_app_token),
 ) -> Response:
-    frame = await session_manager.scroll(dy=dy, quality=quality)
-    return _jpeg_response(frame)
+    result = await session_manager.scroll(dy=dy, quality=quality)
+    return _jpeg_response(result)
 
 
 @app.post("/type")
 async def post_type(
     text: str = Query(default=""),
     enter: bool = Query(default=False),
+    clear: bool = Query(default=False),
     quality: int = Query(default=65, ge=15, le=95),
     _auth: None = Depends(verify_app_token),
 ) -> Response:
-    frame = await session_manager.type_text(text=text, enter=enter, quality=quality)
-    return _jpeg_response(frame)
+    result = await session_manager.type_text(text=text, enter=enter, clear=clear, quality=quality)
+    return _jpeg_response(result)
+
+
+@app.post("/key")
+async def post_key(
+    key: Literal["Backspace", "Enter", "Tab", "Escape", "ClearAll"] = Query(...),
+    quality: int = Query(default=65, ge=15, le=95),
+    _auth: None = Depends(verify_app_token),
+) -> Response:
+    result = await session_manager.press_key(key=key, quality=quality)
+    return _jpeg_response(result)
 
 
 @app.post("/nav")
@@ -356,5 +548,5 @@ async def post_nav(
     quality: int = Query(default=65, ge=15, le=95),
     _auth: None = Depends(verify_app_token),
 ) -> Response:
-    frame = await session_manager.navigate(action=action, quality=quality)
-    return _jpeg_response(frame)
+    result = await session_manager.navigate(action=action, quality=quality)
+    return _jpeg_response(result)

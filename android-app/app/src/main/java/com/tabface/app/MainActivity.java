@@ -2,6 +2,7 @@ package com.tabface.app;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Context;
 import android.content.DialogInterface;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
@@ -9,12 +10,14 @@ import android.graphics.BitmapFactory;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.InputType;
 import android.view.KeyEvent;
 import android.view.LayoutInflater;
 import android.view.MotionEvent;
 import android.view.View;
-import android.view.WindowManager;
+import android.view.ViewTreeObserver;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ImageView;
@@ -37,10 +40,10 @@ import java.util.concurrent.Executors;
  */
 public class MainActivity extends Activity {
 
-    private static final int BACKEND_VIEWPORT_WIDTH = 600;
-    private static final int BACKEND_VIEWPORT_HEIGHT = 900;
+    private static final int DEFAULT_VIEWPORT_WIDTH = 412;
+    private static final int DEFAULT_VIEWPORT_HEIGHT = 820;
     private static final float TAP_MOVEMENT_THRESHOLD_PX = 20.0f;
-    private static final float SCROLL_MULTIPLIER = 1.4f;
+    private static final float SCROLL_MULTIPLIER = 1.35f;
 
     private static final String PREFS_NAME = "tabface_prefs";
     private static final String KEY_BACKEND_URL = "backend_url";
@@ -58,6 +61,8 @@ public class MainActivity extends Activity {
     private ProgressBar topLoadingBar;
     private View statusOverlay;
     private TextView statusMessageText;
+    private View keyboardBar;
+    private EditText editInlineInput;
 
     private SharedPreferences prefs;
     private ExecutorService networkExecutor;
@@ -66,6 +71,11 @@ public class MainActivity extends Activity {
     private Bitmap currentBitmap;
     private volatile boolean isActivityDestroyed = false;
     private volatile boolean isRequestInFlight = false;
+
+    private int remoteViewportWidth = DEFAULT_VIEWPORT_WIDTH;
+    private int remoteViewportHeight = DEFAULT_VIEWPORT_HEIGHT;
+    private int lastSyncedWidth = 0;
+    private int lastSyncedHeight = 0;
 
     private float touchDownX;
     private float touchDownY;
@@ -84,15 +94,18 @@ public class MainActivity extends Activity {
         topLoadingBar = (ProgressBar) findViewById(R.id.topLoadingBar);
         statusOverlay = findViewById(R.id.statusOverlay);
         statusMessageText = (TextView) findViewById(R.id.statusMessageText);
+        keyboardBar = findViewById(R.id.keyboardBar);
+        editInlineInput = (EditText) findViewById(R.id.editInlineInput);
 
+        setupViewportLayoutSync();
         setupViewportTouchListener();
+        setupKeyboardBar();
         setupToolbarButtons();
 
         UpdateManager.checkForUpdates(this, false);
 
         if (isBackendConfigured()) {
             showStatusOverlay(getString(R.string.status_connecting));
-            requestFrame("GET", "/frame?quality=" + getJpegQuality());
         } else {
             showStatusOverlay(getString(R.string.status_configure_backend));
         }
@@ -116,6 +129,10 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        if (keyboardBar != null && keyboardBar.getVisibility() == View.VISIBLE) {
+            hideKeyboardBar();
+            return;
+        }
         long now = System.currentTimeMillis();
         if (now - lastBackPressMs < 2000L) {
             super.onBackPressed();
@@ -123,9 +140,49 @@ public class MainActivity extends Activity {
         }
         lastBackPressMs = now;
         if (isBackendConfigured() && !isRequestInFlight) {
-            requestFrame("POST", "/nav?action=back&quality=" + getJpegQuality());
+            requestFrame("POST", "/nav?action=back&quality=" + getJpegQuality(), false, false);
         }
         Toast.makeText(this, R.string.toast_press_back_exit, Toast.LENGTH_SHORT).show();
+    }
+
+    private void setupViewportLayoutSync() {
+        viewportImageView.getViewTreeObserver().addOnGlobalLayoutListener(
+                new ViewTreeObserver.OnGlobalLayoutListener() {
+                    @Override
+                    public void onGlobalLayout() {
+                        if (isActivityDestroyed || !isBackendConfigured()) {
+                            return;
+                        }
+                        if (keyboardBar.getVisibility() == View.VISIBLE) {
+                            return;
+                        }
+                        int viewW = viewportImageView.getWidth();
+                        int viewH = viewportImageView.getHeight();
+                        if (viewW <= 0 || viewH <= 0) {
+                            return;
+                        }
+                        float aspect = (float) viewH / (float) viewW;
+                        int targetW = (aspect < 1.25f) ? 480 : 412;
+                        int targetH = Math.round(targetW * aspect);
+                        targetH = Math.max(480, Math.min(1280, targetH));
+
+                        boolean changed = Math.abs(targetW - lastSyncedWidth) >= 12
+                                || Math.abs(targetH - lastSyncedHeight) >= 24;
+                        if (changed || currentBitmap == null) {
+                            if (!isRequestInFlight) {
+                                lastSyncedWidth = targetW;
+                                lastSyncedHeight = targetH;
+                                requestFrame(
+                                        "GET",
+                                        "/frame?quality=" + getJpegQuality() + "&w=" + targetW + "&h=" + targetH,
+                                        false,
+                                        false
+                                );
+                            }
+                        }
+                    }
+                }
+        );
     }
 
     private void setupViewportTouchListener() {
@@ -155,6 +212,14 @@ public class MainActivity extends Activity {
                             return true;
                         }
 
+                        float remoteW = (float) Math.max(1, remoteViewportWidth);
+                        float remoteH = (float) Math.max(1, remoteViewportHeight);
+                        float scale = Math.min(viewWidth / remoteW, viewHeight / remoteH);
+                        float drawnW = remoteW * scale;
+                        float drawnH = remoteH * scale;
+                        float offsetX = (viewWidth - drawnW) / 2.0f;
+                        float offsetY = (viewHeight - drawnH) / 2.0f;
+
                         float upX = event.getX();
                         float upY = event.getY();
                         float dx = upX - touchDownX;
@@ -162,25 +227,26 @@ public class MainActivity extends Activity {
                         double distance = Math.hypot(dx, dy);
 
                         if (distance < TAP_MOVEMENT_THRESHOLD_PX) {
-                            int remoteX = mapCoordinate(upX, viewWidth, BACKEND_VIEWPORT_WIDTH);
-                            int remoteY = mapCoordinate(upY, viewHeight, BACKEND_VIEWPORT_HEIGHT);
+                            float normX = Math.max(0f, Math.min(1f, (upX - offsetX) / drawnW));
+                            float normY = Math.max(0f, Math.min(1f, (upY - offsetY) / drawnH));
+                            int remoteX = Math.max(0, Math.min(remoteViewportWidth - 1, Math.round(normX * remoteW)));
+                            int remoteY = Math.max(0, Math.min(remoteViewportHeight - 1, Math.round(normY * remoteH)));
                             String endpoint = "/tap?x=" + remoteX
                                     + "&y=" + remoteY
                                     + "&quality=" + getJpegQuality();
-                            requestFrame("POST", endpoint);
+                            requestFrame("POST", endpoint, true, false);
                         } else {
-                            // Finger dragged up (touchDownY > upY) scrolls viewport down (+dy).
-                            float deltaViewportY = ((touchDownY - upY) / (float) viewHeight)
-                                    * BACKEND_VIEWPORT_HEIGHT
+                            float deltaViewportY = ((touchDownY - upY) / drawnH)
+                                    * remoteH
                                     * SCROLL_MULTIPLIER;
                             int scrollDy = Math.round(deltaViewportY);
                             if (scrollDy == 0) {
-                                scrollDy = (touchDownY >= upY) ? 180 : -180;
+                                scrollDy = (touchDownY >= upY) ? 160 : -160;
                             }
                             scrollDy = Math.max(-2400, Math.min(2400, scrollDy));
                             String endpoint = "/scroll?dy=" + scrollDy
                                     + "&quality=" + getJpegQuality();
-                            requestFrame("POST", endpoint);
+                            requestFrame("POST", endpoint, false, false);
                         }
                         return true;
 
@@ -191,10 +257,91 @@ public class MainActivity extends Activity {
         });
     }
 
-    private static int mapCoordinate(float viewPos, int viewSize, int backendSize) {
-        float clamped = Math.max(0f, Math.min(viewPos, (float) viewSize));
-        int mapped = Math.round((clamped / (float) viewSize) * backendSize);
-        return Math.max(0, Math.min(backendSize - 1, mapped));
+    private void setupKeyboardBar() {
+        Button btnKeySend = (Button) findViewById(R.id.btnKeySend);
+        Button btnKeyEnter = (Button) findViewById(R.id.btnKeyEnter);
+        Button btnKeyBackspace = (Button) findViewById(R.id.btnKeyBackspace);
+        Button btnKeyClear = (Button) findViewById(R.id.btnKeyClear);
+        Button btnKeyClose = (Button) findViewById(R.id.btnKeyClose);
+
+        btnKeySend.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String text = editInlineInput.getText().toString();
+                if (text.length() > 0) {
+                    editInlineInput.setText("");
+                    sendTypedText(text, false);
+                }
+            }
+        });
+
+        btnKeyEnter.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String text = editInlineInput.getText().toString();
+                editInlineInput.setText("");
+                sendTypedText(text, true);
+            }
+        });
+
+        btnKeyBackspace.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                requestFrame("POST", "/key?key=Backspace&quality=" + getJpegQuality(), true, true);
+            }
+        });
+
+        btnKeyClear.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                editInlineInput.setText("");
+                requestFrame("POST", "/key?key=ClearAll&quality=" + getJpegQuality(), true, true);
+            }
+        });
+
+        btnKeyClose.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                hideKeyboardBar();
+            }
+        });
+
+        editInlineInput.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            @Override
+            public boolean onEditorAction(TextView v, int actionId, KeyEvent event) {
+                if (actionId == EditorInfo.IME_ACTION_SEND) {
+                    String text = editInlineInput.getText().toString();
+                    editInlineInput.setText("");
+                    sendTypedText(text, true);
+                    return true;
+                }
+                return false;
+            }
+        });
+    }
+
+    private void showKeyboardBar(boolean isPassword) {
+        if (isPassword) {
+            editInlineInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            editInlineInput.setHint(R.string.dialog_type_password_hint);
+        } else {
+            editInlineInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT);
+            editInlineInput.setHint(R.string.dialog_type_hint);
+        }
+        keyboardBar.setVisibility(View.VISIBLE);
+        editInlineInput.requestFocus();
+        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) {
+            imm.showSoftInput(editInlineInput, InputMethodManager.SHOW_IMPLICIT);
+        }
+    }
+
+    private void hideKeyboardBar() {
+        keyboardBar.setVisibility(View.GONE);
+        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) {
+            imm.hideSoftInputFromWindow(editInlineInput.getWindowToken(), 0);
+        }
     }
 
     private void setupToolbarButtons() {
@@ -209,28 +356,28 @@ public class MainActivity extends Activity {
         btnBack.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                requestFrame("POST", "/nav?action=back&quality=" + getJpegQuality());
+                requestFrame("POST", "/nav?action=back&quality=" + getJpegQuality(), false, false);
             }
         });
 
         btnHome.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                requestFrame("POST", "/nav?action=home&quality=" + getJpegQuality());
+                requestFrame("POST", "/nav?action=home&quality=" + getJpegQuality(), false, false);
             }
         });
 
         btnRefresh.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                requestFrame("POST", "/nav?action=reload&quality=" + getJpegQuality());
+                requestFrame("POST", "/nav?action=reload&quality=" + getJpegQuality(), false, false);
             }
         });
 
         btnRefresh.setOnLongClickListener(new View.OnLongClickListener() {
             @Override
             public boolean onLongClick(View v) {
-                requestFrame("GET", "/frame?quality=" + getJpegQuality());
+                requestFrame("GET", "/frame?quality=" + getJpegQuality(), false, false);
                 return true;
             }
         });
@@ -238,7 +385,15 @@ public class MainActivity extends Activity {
         btnType.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                showTypeDialog();
+                if (!isBackendConfigured()) {
+                    showSettingsDialog();
+                    return;
+                }
+                if (keyboardBar.getVisibility() == View.VISIBLE) {
+                    hideKeyboardBar();
+                } else {
+                    showKeyboardBar(false);
+                }
             }
         });
 
@@ -253,7 +408,9 @@ public class MainActivity extends Activity {
             @Override
             public void onClick(View v) {
                 if (isBackendConfigured()) {
-                    requestFrame("GET", "/frame?quality=" + getJpegQuality());
+                    int w = lastSyncedWidth > 0 ? lastSyncedWidth : remoteViewportWidth;
+                    int h = lastSyncedHeight > 0 ? lastSyncedHeight : remoteViewportHeight;
+                    requestFrame("GET", "/frame?quality=" + getJpegQuality() + "&w=" + w + "&h=" + h, false, false);
                 } else {
                     showSettingsDialog();
                 }
@@ -268,59 +425,16 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void showTypeDialog() {
-        if (!isBackendConfigured()) {
-            showSettingsDialog();
-            return;
-        }
-
-        View dialogView = LayoutInflater.from(this).inflate(R.layout.dialog_type_text, null);
-        final EditText inputField = (EditText) dialogView.findViewById(R.id.editTypeInput);
-
-        AlertDialog.Builder builder = new AlertDialog.Builder(this, AlertDialog.THEME_HOLO_DARK);
-        builder.setTitle(R.string.dialog_type_title);
-        builder.setView(dialogView);
-        builder.setPositiveButton(R.string.dialog_type_send_enter, new DialogInterface.OnClickListener() {
-            @Override
-            public void onClick(DialogInterface dialog, int which) {
-                sendTypedText(inputField.getText().toString(), true);
-            }
-        });
-        builder.setNeutralButton(R.string.dialog_type_send, new DialogInterface.OnClickListener() {
-            @Override
-            public void onClick(DialogInterface dialog, int which) {
-                sendTypedText(inputField.getText().toString(), false);
-            }
-        });
-        builder.setNegativeButton(R.string.dialog_cancel, null);
-
-        final AlertDialog dialog = builder.create();
-        inputField.setOnEditorActionListener(new TextView.OnEditorActionListener() {
-            @Override
-            public boolean onEditorAction(TextView v, int actionId, KeyEvent event) {
-                if (actionId == EditorInfo.IME_ACTION_SEND) {
-                    sendTypedText(inputField.getText().toString(), true);
-                    dialog.dismiss();
-                    return true;
-                }
-                return false;
-            }
-        });
-
-        if (dialog.getWindow() != null) {
-            dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
-        }
-        dialog.show();
-        inputField.requestFocus();
-    }
-
     private void sendTypedText(String text, boolean pressEnter) {
         try {
             String encoded = URLEncoder.encode(text, "UTF-8");
             String endpoint = "/type?text=" + encoded
                     + "&enter=" + (pressEnter ? "true" : "false")
                     + "&quality=" + getJpegQuality();
-            requestFrame("POST", endpoint);
+            requestFrame("POST", endpoint, !pressEnter, !pressEnter);
+            if (pressEnter) {
+                hideKeyboardBar();
+            }
         } catch (UnsupportedEncodingException e) {
             Toast.makeText(this, "UTF-8 encoding error", Toast.LENGTH_SHORT).show();
         }
@@ -355,7 +469,9 @@ public class MainActivity extends Activity {
                 Toast.makeText(MainActivity.this, R.string.toast_settings_saved, Toast.LENGTH_SHORT).show();
 
                 if (isBackendConfigured()) {
-                    requestFrame("GET", "/frame?quality=" + quality);
+                    int w = lastSyncedWidth > 0 ? lastSyncedWidth : remoteViewportWidth;
+                    int h = lastSyncedHeight > 0 ? lastSyncedHeight : remoteViewportHeight;
+                    requestFrame("GET", "/frame?quality=" + quality + "&w=" + w + "&h=" + h, false, false);
                 } else {
                     showStatusOverlay(getString(R.string.status_configure_backend));
                 }
@@ -371,7 +487,12 @@ public class MainActivity extends Activity {
         builder.show();
     }
 
-    private void requestFrame(final String method, final String pathAndQuery) {
+    private void requestFrame(
+            final String method,
+            final String pathAndQuery,
+            final boolean autoOpenKeyboardOnFocus,
+            final boolean keepKeyboardOpen
+    ) {
         if (!isBackendConfigured()) {
             showStatusOverlay(getString(R.string.status_configure_backend));
             return;
@@ -415,6 +536,11 @@ public class MainActivity extends Activity {
                         return;
                     }
 
+                    final int headerW = parseHeaderInt(connection.getHeaderField("X-Viewport-Width"), remoteViewportWidth);
+                    final int headerH = parseHeaderInt(connection.getHeaderField("X-Viewport-Height"), remoteViewportHeight);
+                    final boolean inputFocused = "true".equalsIgnoreCase(connection.getHeaderField("X-Input-Focused"));
+                    final boolean inputPassword = "true".equalsIgnoreCase(connection.getHeaderField("X-Input-Password"));
+
                     inputStream = connection.getInputStream();
                     byte[] jpegBytes = NetworkUtils.readAllBytes(inputStream);
                     final Bitmap decoded = decodeRgb565Bitmap(jpegBytes);
@@ -432,12 +558,19 @@ public class MainActivity extends Activity {
                                 }
                                 return;
                             }
+                            remoteViewportWidth = headerW;
+                            remoteViewportHeight = headerH;
                             Bitmap previous = currentBitmap;
                             currentBitmap = decoded;
                             viewportImageView.setImageBitmap(decoded);
                             statusOverlay.setVisibility(View.GONE);
                             if (previous != null && previous != decoded && !previous.isRecycled()) {
                                 previous.recycle();
+                            }
+                            if (autoOpenKeyboardOnFocus && inputFocused) {
+                                showKeyboardBar(inputPassword);
+                            } else if (!keepKeyboardOpen && !inputFocused && keyboardBar.getVisibility() == View.VISIBLE) {
+                                hideKeyboardBar();
                             }
                             setLoadingState(false);
                             isRequestInFlight = false;
@@ -456,6 +589,18 @@ public class MainActivity extends Activity {
                 }
             }
         });
+    }
+
+    private static int parseHeaderInt(String raw, int fallback) {
+        if (raw == null || raw.trim().length() == 0) {
+            return fallback;
+        }
+        try {
+            int val = Integer.parseInt(raw.trim());
+            return val > 0 ? val : fallback;
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
     }
 
     @SuppressWarnings("deprecation")
